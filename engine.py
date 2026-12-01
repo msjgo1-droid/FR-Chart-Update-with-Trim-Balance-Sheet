@@ -50,7 +50,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-12-01.1"
+ENGINE_VERSION = "2026-12-01.2"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -121,6 +121,18 @@ _MONTH_BUY_RE = re.compile(
     r'sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s*buy\b',
     re.IGNORECASE,
 )
+# Some Balance Sheets don't write the word "buy" at all - instead they have a
+# column headed "ORDER" whose cells hold a short code plus a dash plus a bare
+# month abbreviation (e.g. "AA -NOV", "AA - NOV"). That same column is often
+# reused further down the sheet for an unrelated item-description table, so
+# this pattern is only trusted when found inside a column whose own header
+# says "ORDER" or "BUYING TRACK" - never from a blind whole-sheet scan, to
+# avoid matching unrelated hyphenated text (dates, material codes, etc.).
+_MONTH_CODE_DASH_RE = re.compile(
+    r'\b[A-Za-z]{1,6}\s*-\s*(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|'
+    r'sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b',
+    re.IGNORECASE,
+)
 _MONTH_NAMES = {
     "jan": "Jan", "feb": "Feb", "mar": "Mar", "apr": "Apr", "may": "May", "jun": "Jun",
     "jul": "Jul", "aug": "Aug", "sep": "Sep", "oct": "Oct", "nov": "Nov", "dec": "Dec",
@@ -132,22 +144,32 @@ def _normalize_buy_month(month_token):
 
 
 def detect_buy_month(bs_ws, max_row=200, max_col=60):
-    """Scans a style's Balance Sheet for a "Nov buy" / "Oct buy" / "Sep
-    buy" style phrase (any month, full name or abbreviation, any spacing/
-    punctuation/case) - this is how a style is marked as belonging to a
-    particular month's buy. A cell near a "BUYING TRACK"-labeled header
-    (the FR chart's own name for this same field) is checked first since
-    that is the most likely spot; failing that, the whole sheet is scanned
-    so this still works on a differently laid out Balance Sheet. Returns a
-    normalized "Oct buy" / "Nov buy" / ... string, or None if no such
-    phrase is found anywhere."""
+    """Scans a style's Balance Sheet for which month's buy it belongs to.
+    Two real-world conventions are supported: (1) a plain "Nov buy" / "Oct
+    buy" phrase anywhere near a "BUYING TRACK" header, and (2) a column
+    headed "ORDER" whose cells hold a short code + dash + bare month
+    abbreviation (e.g. "AA -NOV") - common on Balance Sheets that share
+    that same column with an unrelated item-description table further
+    down, so the dash+month pattern is only trusted inside a column headed
+    "ORDER"/"BUYING TRACK", never from a blind whole-sheet scan. Failing
+    both, the whole sheet is scanned for the plain "<month> buy" phrase so
+    this still works on a differently laid out sheet. Returns a normalized
+    "Oct buy" / "Nov buy" / ... string, or None if nothing is found."""
     last_row = min(max_row, bs_ws.max_row or 0)
     last_col = min(max_col, bs_ws.max_column or 0)
+
+    # Columns whose own header names this field, under either convention.
+    label_cols = []
     track_label_cells = []
-    for r in range(1, last_row + 1):
+    for r in range(1, min(10, last_row) + 1):
         for c in range(1, last_col + 1):
             v = bs_ws.cell(row=r, column=c).value
-            if v is not None and "buying track" in str(v).strip().lower():
+            if v is None:
+                continue
+            vs = str(v).strip().lower()
+            if vs == "order":
+                label_cols.append(c)
+            elif "buying track" in vs:
                 track_label_cells.append((r, c))
 
     for (r, c) in track_label_cells:
@@ -156,6 +178,19 @@ def detect_buy_month(bs_ws, max_row=200, max_col=60):
             if v is None:
                 continue
             m = _MONTH_BUY_RE.search(str(v))
+            if m:
+                norm = _normalize_buy_month(m.group(1))
+                if norm:
+                    return f"{norm} buy"
+        label_cols.append(c)
+
+    for c in label_cols:
+        for r in range(1, last_row + 1):
+            v = bs_ws.cell(row=r, column=c).value
+            if v is None:
+                continue
+            vstr = str(v)
+            m = _MONTH_BUY_RE.search(vstr) or _MONTH_CODE_DASH_RE.search(vstr)
             if m:
                 norm = _normalize_buy_month(m.group(1))
                 if norm:
@@ -450,6 +485,33 @@ def get_style_number(ws):
         v = ws.cell(row=r + 1, column=c).value
         if v is not None:
             return v
+    return None
+
+
+def _style_number_key(v):
+    """Normalizes a style number for matching a Balance Sheet's own style
+    number against whatever is sitting in the FR chart's STYLE NO column
+    for that row - needed because a "SEEDING & SPECIAL" style block often
+    has more than just the bare number typed into that one cell (e.g.
+    "1181432\n\n\nSCREEN PRINTED" or "1181430\n\nSCREEN PRINTED\n", a
+    process note on its own line below the number). Only the LEADING
+    number is ever the style number; anything after it on the same cell
+    is a note, never part of the number, so it is never required to
+    match. Returns None for a value with no number in it at all, so a
+    genuinely different cell never matches by accident."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        iv = int(v)
+        return str(iv) if iv == v else str(v)
+    s = str(v).strip()
+    if not s:
+        return None
+    m = re.match(r'\s*(\d+)', s)
+    if m:
+        return str(int(m.group(1)))
     return None
 
 
@@ -1810,12 +1872,21 @@ def fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out, pres
     later style block further down the sheet already starts well below
     label_row and is untouched by this."""
     target_row = None
+    want_key = _style_number_key(style_number)
     for r in range(1, ws.max_row + 1):
         v = ws.cell(row=r, column=style_col).value
         if v == style_number or (isinstance(v, (int, float)) and isinstance(style_number, (int, float)) and v == style_number):
             target_row = r
             break
         if v is not None and str(v).strip() == str(style_number).strip():
+            target_row = r
+            break
+        # A "SEEDING & SPECIAL" style block often has more than just the
+        # bare number in its STYLE NO cell (a process note on its own
+        # line below it, e.g. "1181432\n\n\nSCREEN PRINTED") - matched by
+        # leading number only, never requiring the rest of the cell to
+        # match too (see _style_number_key).
+        if want_key is not None and _style_number_key(v) == want_key:
             target_row = r
             break
     if target_row is None:
@@ -2541,8 +2612,10 @@ def graft_richvalue_images(original_bytes, processed_bytes, sheet_name, owners, 
         sn = o["style_number"]
         if sn in new_rows:
             continue
+        want_key = _style_number_key(sn)
         for r in range(1, ws_after.max_row + 1):
-            if ws_after.cell(row=r, column=style_col).value == sn:
+            v = ws_after.cell(row=r, column=style_col).value
+            if v == sn or (want_key is not None and _style_number_key(v) == want_key):
                 new_rows[sn] = r
                 break
 

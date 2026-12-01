@@ -37,7 +37,9 @@ TEXT = {
 - 필요한 줄 수가 기존 스타일 블록의 행 수보다 많으면, 해당 스타일 블록 전체를 자동으로 늘리고 (다른 컬럼들의 병합, 수식, 아래 스타일들 위치도 같이 안전하게 조정) 부족한 만큼 채웁니다.
 - 헤더에 **BULK FB / TRIM** 그룹 제목과 구분선을 자동으로 넣습니다.
 - 스크롤을 내려도 TRIM SCHEDULE 배너(라벨 포함) 줄이 상단에 고정되도록 틀고정을 자동으로 설정합니다.
-- SKETCH처럼 셀에 직접 삽입된 사진(엑셀의 "셀에 그림 넣기" 기능이든, 일반 그림 삽입이든)이 있으면 보존해서 그대로 가져오고, 스타일 블록이 늘어나도 각자 자기 스타일 위치를 계속 따라가도록 위치를 맞춰줍니다.
+- SKETCH처럼 셀에 직접 삽입된 사진(엑셀의 "셀에 그림 넣기" 기능이든, 일반 그림 삽입이든, 여러 장이 그룹으로 묶여 있든)이 있으면 원본 그대로 보존해서 가져오고, 스타일 블록이 늘어나도 각자 자기 스타일 위치를 계속 따라가도록 위치를 맞춰줍니다.
+- Qty Needed가 정확히 0으로 입력된 품목은 FR차트에 아예 추가하지 않습니다 (빈칸은 "아직 미기입"으로 보고 그대로 반영하지만, 숫자 0은 "이 PO엔 필요 없음"으로 보고 건너뜁니다).
+- ETD/ETA가 날짜 형식이 아니라 "est. ready on 16 Dec."처럼 다른 칸과 겹치거나 글로 풀어 쓴 경우에도, 안에 들어있는 날짜(일+월)를 찾아내 인식합니다.
 - TRIM 영역 오른쪽, 실제 내용이 없는 칸에 남아있는 지저분한 선이나 옛날 자료는 자동으로 깨끗하게 지웁니다.
 """,
         "split_keyword_label": "사이즈별로 줄을 나눌 항목 키워드 (기본: hangtag)",
@@ -233,6 +235,18 @@ if process_clicked:
             image_cells = engine.extract_richvalue_image_cells(original_bytes, fr_sheet_name)
             image_owners = engine.resolve_image_style_owners(ws_pre, style_col_pre, image_cells)
 
+            # Plain/grouped floating pictures (not Picture-in-Cell) are
+            # ALSO captured from the raw original file before anything
+            # touches it - openpyxl silently drops a picture out of any
+            # multi-picture group shape on save, which looks fine but is
+            # exactly the kind of inconsistency Excel flags with its own
+            # "repair this file?" prompt. Grafting the original drawing
+            # back on afterward (below) sidesteps that entirely.
+            _d_target, _d_bytes, _d_rels_target, _d_rels_bytes, drawing_anchors = (
+                engine.extract_drawing_anchors(original_bytes, fr_sheet_name)
+            )
+            drawing_owners = engine.resolve_drawing_image_owners(ws_pre, style_col_pre, drawing_anchors)
+
             bs_wbs = []
             for f in bs_files:
                 f.seek(0)
@@ -251,6 +265,14 @@ if process_clicked:
                 processed_bytes, _img_info = engine.graft_richvalue_images(
                     original_bytes, processed_bytes, fr_sheet_name,
                     image_owners, fr_wb[fr_sheet_name], style_col_pre,
+                )
+
+            if drawing_owners:
+                styles_with_other_image = {o["style_number"] for o in image_owners}
+                processed_bytes = engine.graft_drawing_images(
+                    original_bytes, processed_bytes, fr_sheet_name,
+                    drawing_owners, fr_wb[fr_sheet_name], style_col_pre,
+                    styles_with_other_image=styles_with_other_image, log=proc_log,
                 )
 
             st.session_state["result_bytes"] = processed_bytes

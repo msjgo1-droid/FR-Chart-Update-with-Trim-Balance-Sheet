@@ -50,7 +50,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-12-01.2"
+ENGINE_VERSION = "2026-12-01.3"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -639,17 +639,67 @@ def find_trim_section_layout(ws):
 _EXCEL_ERRORS = {"#REF!", "#VALUE!", "#DIV/0!", "#N/A", "#NAME?", "#NULL!", "#NUM!"}
 
 
+_TEXT_DATE_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+# A Balance Sheet's ETD/ETA cell is sometimes not a real date at all but a
+# short free-text note instead - typically because the exact date isn't
+# firm yet and a mill/PI note like "est. ready on 16 Dec." gets typed
+# straight into the ETD column (often duplicating part of a neighboring
+# PI/note cell - what reads as the date having been "combined across
+# cells"). Either "<day> <month>" or "<month> <day>" order is matched,
+# any separator, ordinal suffix, case, or short/long month spelling.
+_TEXT_DATE_RE = re.compile(
+    r'\b(\d{1,2})(?:st|nd|rd|th)?\s*[-/.,]?\s*'
+    r'(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b'
+    r'|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s*[-/.,]?\s*'
+    r'(\d{1,2})(?:st|nd|rd|th)?\b',
+    re.IGNORECASE,
+)
+
+
+def _parse_text_date(v):
+    """Best-effort fallback for an ETD/ETA value that isn't a real date -
+    pulls a "<day> <month>" or "<month> <day>" pattern out of free text
+    (e.g. "est. ready on 16 Dec.") and returns it in the same "M/D" shape
+    a genuine date would get from _fmt_date. None if `v` isn't a string or
+    no such pattern is found."""
+    if not isinstance(v, str):
+        return None
+    m = _TEXT_DATE_RE.search(v)
+    if not m:
+        return None
+    if m.group(1) and m.group(2):
+        day, mon = m.group(1), m.group(2)
+    elif m.group(3) and m.group(4):
+        mon, day = m.group(3), m.group(4)
+    else:
+        return None
+    month_num = _TEXT_DATE_MONTHS.get(mon.strip().lower()[:3])
+    if not month_num:
+        return None
+    try:
+        day_num = int(day)
+    except ValueError:
+        return None
+    if not (1 <= day_num <= 31):
+        return None
+    return f"{month_num}/{day_num}"
+
+
 def _fmt_date(v):
-    """Only ever return a clean month/day for a genuine date value - a
-    Balance Sheet's ETD/ETA cell can have stray text typed into it by
-    mistake (a tracking note, "IN FAC", a broken formula's #REF! error),
-    and none of that is a date, so it's dropped rather than passed
-    through as-is."""
+    """Returns a clean month/day for a genuine date value, or - failing
+    that - for a free-text note that clearly spells one out (see
+    _parse_text_date). A Balance Sheet's ETD/ETA cell can also have
+    unrelated stray text typed into it by mistake (a tracking note, "IN
+    FAC", a broken formula's #REF! error) - none of that contains a
+    recognizable date, so it's dropped rather than passed through as-is."""
     if isinstance(v, datetime.datetime):
         return f"{v.month}/{v.day}"
     if isinstance(v, datetime.date):
         return f"{v.month}/{v.day}"
-    return ""
+    return _parse_text_date(v) or ""
 
 
 def _clean(v):
@@ -671,6 +721,17 @@ def _fmt_qty(vals):
     if not nums:
         return ""
     return f"{sum(nums):,.0f}"
+
+
+def _qty_is_zero(vals):
+    """True only when every genuinely-numeric value among `vals` is
+    present and they sum to exactly 0 - i.e. Qty Needed was actually
+    entered as zero, not just left blank (a blank Qty Needed says
+    nothing either way, so it never skips a line on its own)."""
+    nums = [v for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if not nums:
+        return False
+    return sum(nums) == 0
 
 
 def _has_value(v):
@@ -969,6 +1030,14 @@ def extract_trim_rows(ws, layout, split_keyword="hangtag"):
                     remark_val = _clean(eff(rr, col_remark))
                     remark_fill = eff_fill(rr, col_remark)
 
+                    # A Qty Needed of exactly 0 means this particular
+                    # size/line genuinely isn't needed for this PO (not
+                    # just "not entered yet", which stays blank) - so it's
+                    # left out of the FR chart entirely, same as if the
+                    # Balance Sheet had no row for it at all.
+                    if _qty_is_zero([needed_raw]):
+                        continue
+
                     etd1, eta1, track1, qty1 = leg_values_single_row(rr, order1)
                     if _any_filled(etd1, eta1, track1, qty1):
                         etd1_fill, eta1_fill, track1_fill, qty1_fill = leg_fills_single_row(rr, order1)
@@ -1009,6 +1078,13 @@ def extract_trim_rows(ws, layout, split_keyword="hangtag"):
                 item_fill = eff_fill(start, col_item)
                 remark_val = _clean(eff(start, col_remark))
                 remark_fill = eff_fill(start, col_remark)
+
+                # Same rule as the per-size-line case above: Qty Needed
+                # entered as exactly 0 means this item isn't needed for
+                # this PO, so none of its lines go into the FR chart.
+                if _qty_is_zero(needed_raws):
+                    r = end + 1
+                    continue
 
                 etd1, eta1, track1, qtys1 = leg_values_block(start, end, order1)
                 if _any_filled(etd1, eta1, track1, *qtys1):
@@ -2810,6 +2886,271 @@ def _validate_xlsx_zip_structure(xlsx_bytes):
                 problems.append(f"{n}: relationship target missing ({tgt})")
 
     return problems
+
+
+# ---------------------------------------------------------------------------
+# floating / grouped drawing images (e.g. two-up SKETCH swatches placed as
+# plain pictures or a group shape, NOT Excel's "Picture in Cell" feature)
+# ---------------------------------------------------------------------------
+# openpyxl has a real, independent limitation here: whenever a drawing uses a
+# GROUP shape that contains more than one picture, openpyxl silently drops
+# every picture but one from that group the moment the workbook is loaded
+# and saved back out - confirmed by a plain load+save round-trip of the
+# user's own file with no other processing involved at all. The group
+# itself still "looks" fine afterward (valid XML, no missing references)
+# but its remaining content no longer matches its own recorded bounding
+# box, which is exactly the kind of inconsistency Excel's own stricter
+# parser flags with its "we found a problem with some content" repair
+# prompt. The fix mirrors the Picture-in-Cell approach above: never let
+# openpyxl's drawing writer be the source of truth for a sheet that has a
+# drawing part at all - copy that part byte-for-byte from the ORIGINAL file
+# instead, re-pointing only the handful of row numbers that place each
+# top-level picture/group, via plain text surgery (not XML reserialization,
+# which could subtly rewrite namespace prefixes some other part of the
+# file still depends on).
+
+_XDR_NS = "{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}"
+_DRAWING_ANCHOR_RE = re.compile(
+    r'<xdr:(twoCellAnchor|oneCellAnchor|absoluteAnchor)\b.*?</xdr:\1>', re.DOTALL,
+)
+_DRAWING_FROM_ROW_RE = re.compile(r'(<xdr:from>.*?<xdr:row>)(\d+)(</xdr:row>.*?</xdr:from>)', re.DOTALL)
+_DRAWING_TO_ROW_RE = re.compile(r'(<xdr:to>.*?<xdr:row>)(\d+)(</xdr:row>.*?</xdr:to>)', re.DOTALL)
+
+
+def _worksheet_drawing_target(zf, ws_target):
+    """Resolves a worksheet part path (e.g. "xl/worksheets/sheet1.xml") to
+    the drawing part it embeds (e.g. "xl/drawings/drawing1.xml"), or None
+    if that sheet has no drawing relationship at all - the normal case."""
+    import posixpath
+    names = set(zf.namelist())
+    parts = ws_target.rsplit("/", 1)
+    rels_name = parts[0] + "/_rels/" + parts[1] + ".rels"
+    if rels_name not in names:
+        return None
+    sheet_bytes = zf.read(ws_target)
+    m = re.search(rb'<drawing [^>]*r:id="(rId\d+)"', sheet_bytes)
+    if not m:
+        return None
+    rid = m.group(1).decode("ascii")
+    rels_xml = ET.fromstring(zf.read(rels_name))
+    for rel in rels_xml.iter(f"{_PKG_REL_NS}Relationship"):
+        if rel.get("Id") == rid:
+            target = (rel.get("Target") or "")
+            if target.startswith("/"):
+                return target.lstrip("/")
+            return posixpath.normpath(posixpath.join(parts[0], target))
+    return None
+
+
+def extract_drawing_anchors(original_bytes, sheet_name):
+    """Scans the ORIGINAL file's raw zip for a floating-drawing part (plain
+    pictures and/or group shapes) attached to `sheet_name`. Returns
+    (drawing_target, drawing_bytes, rels_target, rels_bytes, anchors) -
+    all None/[] if that sheet has no drawing part at all. `anchors` is a
+    list of {"index": i, "from_row": int|None, "to_row": int|None} (both
+    0-indexed, i.e. straight off the XML) - one per TOP-LEVEL anchor
+    element in drawing part order; `index` is that anchor's position
+    among `_DRAWING_ANCHOR_RE` matches, used later to pair it back up."""
+    zf = zipfile.ZipFile(io.BytesIO(original_bytes))
+    names = set(zf.namelist())
+    ws_target = _richvalue_sheet_target(zf, sheet_name)
+    if not ws_target or ws_target not in names:
+        return None, None, None, None, []
+    drawing_target = _worksheet_drawing_target(zf, ws_target)
+    if not drawing_target or drawing_target not in names:
+        return None, None, None, None, []
+    drawing_bytes = zf.read(drawing_target)
+    d_parts = drawing_target.rsplit("/", 1)
+    rels_target = d_parts[0] + "/_rels/" + d_parts[1] + ".rels"
+    rels_bytes = zf.read(rels_target) if rels_target in names else None
+
+    drawing_text = drawing_bytes.decode("utf-8")
+    anchors = []
+    for i, m in enumerate(_DRAWING_ANCHOR_RE.finditer(drawing_text)):
+        text = m.group(0)
+        fm = _DRAWING_FROM_ROW_RE.search(text)
+        tm = _DRAWING_TO_ROW_RE.search(text)
+        anchors.append({
+            "index": i,
+            "from_row": int(fm.group(2)) if fm else None,
+            "to_row": int(tm.group(2)) if tm else None,
+        })
+    return drawing_target, drawing_bytes, rels_target, rels_bytes, anchors
+
+
+def resolve_drawing_image_owners(ws_pre, style_col, anchors):
+    """Pairs each anchor from extract_drawing_anchors with the style number
+    owning its row at capture time (read from the still-unmodified
+    worksheet), the same way resolve_image_style_owners does for
+    Picture-in-Cell photos. `style` is None for an anchor that falls
+    outside every style block (or has no row info at all, e.g. an
+    absoluteAnchor) - graft_drawing_images gives those a safe fallback
+    home instead of leaving them wherever they land."""
+    if not anchors or style_col is None:
+        return []
+    blocks = enumerate_style_blocks(ws_pre, style_col)
+    owners = []
+    for a in anchors:
+        if a["from_row"] is None:
+            owners.append({"index": a["index"], "style": None, "row_offset": None, "row_span": None})
+            continue
+        excel_row = a["from_row"] + 1
+        owner = None
+        offset = None
+        for style_value, start, end in blocks:
+            if start <= excel_row <= end:
+                owner = style_value
+                offset = excel_row - start
+                break
+        span = (a["to_row"] - a["from_row"]) if a["to_row"] is not None else None
+        owners.append({"index": a["index"], "style": owner, "row_offset": offset, "row_span": span})
+    return owners
+
+
+def _shift_drawing_anchor_text(anchor_text, new_from_row, new_to_row):
+    def sub_from(m):
+        return m.group(1) + str(new_from_row) + m.group(3)
+    anchor_text = _DRAWING_FROM_ROW_RE.sub(sub_from, anchor_text, count=1)
+    if new_to_row is not None:
+        def sub_to(m):
+            return m.group(1) + str(new_to_row) + m.group(3)
+        anchor_text = _DRAWING_TO_ROW_RE.sub(sub_to, anchor_text, count=1)
+    return anchor_text
+
+
+def graft_drawing_images(original_bytes, processed_bytes, sheet_name, drawing_owners,
+                          ws_after, style_col, styles_with_other_image=None, log=None):
+    """Replaces whatever `processed_bytes` (an already openpyxl-saved
+    workbook) ended up with for this sheet's floating-drawing part with a
+    byte-faithful copy of the ORIGINAL drawing XML, with only each
+    top-level anchor's row numbers updated to follow its owning style's
+    new block position - sidestepping openpyxl's own drawing writer
+    entirely, since it silently drops pictures out of a multi-picture
+    group shape on every save (see the comment above this section). A
+    no-op (returns `processed_bytes` unchanged) when the original sheet
+    has no drawing part, or `drawing_owners` is empty. An anchor whose
+    style can't be resolved is placed on the last style block (scanning
+    backwards) that has no picture of its own through EITHER this
+    mechanism or `styles_with_other_image` (styles already covered by a
+    Picture-in-Cell photo) - if every block already has one, it's left
+    exactly where it was and noted in `log`."""
+    if not drawing_owners:
+        return processed_bytes
+
+    drawing_target, drawing_bytes, rels_target, rels_bytes, _anchors = extract_drawing_anchors(
+        original_bytes, sheet_name
+    )
+    if drawing_target is None or drawing_bytes is None:
+        return processed_bytes
+
+    drawing_text = drawing_bytes.decode("utf-8")
+    anchor_matches = list(_DRAWING_ANCHOR_RE.finditer(drawing_text))
+
+    blocks = enumerate_style_blocks(ws_after, style_col)
+    block_by_style = {}
+    for style_value, start, _end in blocks:
+        block_by_style.setdefault(style_value, start)
+
+    has_image = set(styles_with_other_image or [])
+    for o in drawing_owners:
+        if o["style"] is not None and o["style"] in block_by_style:
+            has_image.add(o["style"])
+    candidates = [sv for sv, _start, _end in reversed(blocks) if sv not in has_image]
+
+    new_rows_by_index = {}
+    for o in drawing_owners:
+        idx = o["index"]
+        if idx >= len(anchor_matches):
+            continue
+        span = o["row_span"]
+        if o["style"] is not None and o["style"] in block_by_style:
+            new_start = block_by_style[o["style"]]
+            new_from = (new_start - 1) + (o["row_offset"] or 0)
+        elif candidates:
+            target_style = candidates.pop(0)
+            new_start = block_by_style[target_style]
+            new_from = new_start - 1
+            has_image.add(target_style)
+            if log is not None:
+                log.append(
+                    f"연결된 스타일을 찾지 못한 사진 1개를 스타일({target_style})의 "
+                    f"SKETCH 위치로 옮겼습니다 - 다른 스타일 사진이면 알려주세요."
+                )
+        else:
+            if log is not None:
+                log.append("연결된 스타일을 찾지 못한 사진이 있어 원래 위치를 그대로 두었습니다 - 확인해주세요.")
+            continue
+        new_to = (new_from + span) if span is not None else None
+        new_rows_by_index[idx] = (new_from, new_to)
+
+    if new_rows_by_index:
+        pieces = []
+        last_end = 0
+        for i, m in enumerate(anchor_matches):
+            pieces.append(drawing_text[last_end:m.start()])
+            anchor_text = m.group(0)
+            if i in new_rows_by_index:
+                new_from, new_to = new_rows_by_index[i]
+                anchor_text = _shift_drawing_anchor_text(anchor_text, new_from, new_to)
+            pieces.append(anchor_text)
+            last_end = m.end()
+        pieces.append(drawing_text[last_end:])
+        drawing_text = "".join(pieces)
+    rebuilt_drawing_bytes = drawing_text.encode("utf-8")
+
+    # ---- media: always copy the original drawing's own images in under
+    # fresh, guaranteed-unused names, rather than trusting that whatever
+    # path openpyxl (or an earlier richvalue graft) already used is free
+    # or holds the same content - cheap, and avoids any chance of two
+    # unrelated images ending up sharing one path. ----
+    proc_zip_in = zipfile.ZipFile(io.BytesIO(processed_bytes))
+    proc_names = set(proc_zip_in.namelist())
+    orig_zip = zipfile.ZipFile(io.BytesIO(original_bytes))
+
+    rels_text = rels_bytes.decode("utf-8") if rels_bytes else ""
+    used_media_paths = set(proc_names)
+
+    def fresh_media_name(ext):
+        i = 1
+        while f"xl/media/image{i}.{ext}" in used_media_paths:
+            i += 1
+        name = f"xl/media/image{i}.{ext}"
+        used_media_paths.add(name)
+        return name
+
+    media_to_write = {}
+    if rels_bytes:
+        for m in list(re.finditer(r'Target="(\.\./media/[^"]+)"', rels_text)):
+            rel_target = m.group(1)
+            ext = rel_target.rsplit(".", 1)[-1]
+            new_name = fresh_media_name(ext)
+            orig_media_path = "xl/" + rel_target.replace("../", "")
+            if orig_media_path in orig_zip.namelist():
+                media_to_write[new_name] = orig_zip.read(orig_media_path)
+            rels_text = rels_text.replace(
+                f'Target="{rel_target}"', f'Target="../{new_name[len("xl/"):]}"'
+            )
+    rebuilt_rels_bytes = rels_text.encode("utf-8") if rels_bytes else None
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in proc_zip_in.infolist():
+            data = proc_zip_in.read(item.filename)
+            if item.filename == drawing_target:
+                data = rebuilt_drawing_bytes
+            elif rebuilt_rels_bytes is not None and item.filename == rels_target:
+                data = rebuilt_rels_bytes
+            zout.writestr(item, data)
+        if rebuilt_rels_bytes is not None and rels_target not in proc_names:
+            zout.writestr(rels_target, rebuilt_rels_bytes)
+        for name, data in media_to_write.items():
+            zout.writestr(name, data)
+
+    final_bytes = out_buf.getvalue()
+    problems = _validate_xlsx_zip_structure(final_bytes)
+    if problems:
+        raise EngineError("drawing_graft_produced_invalid_zip: " + "; ".join(problems))
+    return final_bytes
 
 
 class EngineError(Exception):

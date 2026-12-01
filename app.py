@@ -31,11 +31,13 @@ TEXT = {
 - 모든 라벨/데이터 글자 크기는 20pt로 통일되고, "TRIM SCHEDULE" 같은 상단 배너 칸은 늘어난 7개 컬럼 전체를 덮도록 자동으로 넓어집니다. 7개 항목 라벨(Item | Qty Needed | Stock | Shipped Qty | ETD | ETA | AWB#(Tracking#))은 별도의 줄을 새로 만들지 않고, 그 배너 칸 안에 줄바꿈으로 같이 표시됩니다 — 그래서 데이터 영역에 빈 줄이 하나도 추가되지 않습니다.
 - 스타일당 TRIM 영역을 **7개 컬럼(Item / Qty Needed / Stock / Shipped Qty / ETD / ETA / AWB#(Tracking#)) x N개 행**의 실제 표(테두리 포함)로 바꿔 넣습니다.
 - 숫자 항목(Qty Needed/Stock/Shipped Qty)에 `#REF!` 같은 엑셀 오류 값이 있으면 제외하고 숫자만 가져오며, ETD/ETA는 실제 날짜 값만 가져옵니다.
-- 처음 처리되는 스타일의 경우, 기존에 있던 내용 중 **여러 항목에 값이 채워진 '구조화된' 데이터**(예: 수기로 번호 매겨 적어둔 리스트)는 새로 가져오는 데이터보다 **위쪽**에 각자 번호를 유지한 채 그대로 보존되고, **항목이 1개뿐인 자유 형식 메모**는 보기 편하게 7개 칸을 하나로 병합해서 맨 **아래**에 보존됩니다 (둘 다 삭제되지 않고, 새 데이터와 합쳐지지 않은 채 각각 따로 쌓입니다). 이렇게 보존된 내용은 이후 다시 처리해도 계속 유지됩니다.
+- **Item / Qty Needed / Stock / Shipped Qty / ETD / ETA / AWB#(Tracking#) 7개 항목은 매번 이번에 올린 Balance Sheet 내용으로 항상 완전히 덮어씁니다** - 가먼트 수량 등은 종종 바뀌므로, 예전 수기 내용이나 이전 실행 결과가 남아있지 않습니다.
+- **REMARK 칸만은 예외**입니다 - 기존에 적혀 있던 내용(수기 메모든, 이전에 이 도구가 적어둔 내용이든)은 절대 지우지 않고, 새 내용이 있을 때만 번호를 매겨 아래에 추가합니다(예: "1. 기존 메모" → "1. 기존 메모\n2. 새 내용"). 같은 내용이 이미 있으면 중복으로 또 추가하지 않습니다.
+- Balance Sheet 어딘가에 **"Oct buy"/"Nov buy"/"Sep buy"**처럼 월 표시가 있으면(보통 BUYING TRACK 항목 근처), 그 스타일의 REMARK 첫 줄에 자동으로 같은 표시가 추가됩니다 - OCT+NOV BUY처럼 여러 달 buy가 한 FR차트에 섞여 있을 때 어떤 스타일이 몇 월 buy인지 한눈에 구분하기 위한 것입니다.
 - 필요한 줄 수가 기존 스타일 블록의 행 수보다 많으면, 해당 스타일 블록 전체를 자동으로 늘리고 (다른 컬럼들의 병합, 수식, 아래 스타일들 위치도 같이 안전하게 조정) 부족한 만큼 채웁니다.
 - 헤더에 **BULK FB / TRIM** 그룹 제목과 구분선을 자동으로 넣습니다.
 - 스크롤을 내려도 TRIM SCHEDULE 배너(라벨 포함) 줄이 상단에 고정되도록 틀고정을 자동으로 설정합니다.
-- SKETCH처럼 셀에 직접 삽입된 사진(엑셀의 "셀에 그림 넣기" 기능)이 있으면 보존해서 그대로 가져옵니다.
+- SKETCH처럼 셀에 직접 삽입된 사진(엑셀의 "셀에 그림 넣기" 기능이든, 일반 그림 삽입이든)이 있으면 보존해서 그대로 가져오고, 스타일 블록이 늘어나도 각자 자기 스타일 위치를 계속 따라가도록 위치를 맞춰줍니다.
 - TRIM 영역 오른쪽, 실제 내용이 없는 칸에 남아있는 지저분한 선이나 옛날 자료는 자동으로 깨끗하게 지웁니다.
 """,
         "split_keyword_label": "사이즈별로 줄을 나눌 항목 키워드 (기본: hangtag)",
@@ -236,7 +238,10 @@ if process_clicked:
                 f.seek(0)
                 bs_wbs.append(openpyxl.load_workbook(io.BytesIO(f.read()), data_only=True))
 
-            results = engine.process(fr_wb, fr_sheet_name, bs_wbs, split_keyword=split_keyword)
+            proc_log = []
+            styles_with_cell_photo = {o["style_number"] for o in image_owners}
+            results = engine.process(fr_wb, fr_sheet_name, bs_wbs, split_keyword=split_keyword,
+                                      log=proc_log, styles_with_cell_photo=styles_with_cell_photo)
 
             buf = io.BytesIO()
             fr_wb.save(buf)
@@ -250,6 +255,7 @@ if process_clicked:
 
             st.session_state["result_bytes"] = processed_bytes
             st.session_state["results"] = results
+            st.session_state["proc_log"] = proc_log
             st.session_state["fr_filename"] = fr_file.name
         except engine.EngineError as e:
             st.error(T["process_error"].format(e=status_text(str(e))))
@@ -278,6 +284,9 @@ if "results" in st.session_state:
             )
         else:
             st.warning(T["result_warn"].format(style=style, sheet=r.get("sheet"), status=status_text(status)))
+
+for log_line in st.session_state.get("proc_log", []):
+    st.info(log_line)
 
 if "result_bytes" in st.session_state:
     base_name = st.session_state.get("fr_filename", "FR_updated.xlsx")

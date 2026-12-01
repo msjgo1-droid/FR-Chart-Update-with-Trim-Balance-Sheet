@@ -50,7 +50,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-11-06.1"
+ENGINE_VERSION = "2026-12-01.1"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -102,6 +102,105 @@ def _classify_trim_field(text):
     if "qty" in t or "quantity" in t or "q'ty" in t:
         return "shipped_qty"
     return None
+
+
+# --------------------------------------------------------------------------
+# buy-month detection + non-destructive REMARK append
+# --------------------------------------------------------------------------
+# One FR chart very often combines more than one month's buy (e.g. an
+# "OCT+NOV BUY" sheet), and the FR chart itself has no reliable way to show,
+# per style, which month that style's own Balance Sheet actually belongs to.
+# Each Balance Sheet marks this with a plain "<month> buy" phrase somewhere
+# near its own header info (the same field the FR chart itself calls
+# "BUYING TRACK") - found here by meaning, the same way every other field in
+# this file is, so it keeps working regardless of exactly where that phrase
+# sits on a given Balance Sheet.
+
+_MONTH_BUY_RE = re.compile(
+    r'\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|'
+    r'sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s*buy\b',
+    re.IGNORECASE,
+)
+_MONTH_NAMES = {
+    "jan": "Jan", "feb": "Feb", "mar": "Mar", "apr": "Apr", "may": "May", "jun": "Jun",
+    "jul": "Jul", "aug": "Aug", "sep": "Sep", "oct": "Oct", "nov": "Nov", "dec": "Dec",
+}
+
+
+def _normalize_buy_month(month_token):
+    return _MONTH_NAMES.get(month_token.strip().lower()[:3])
+
+
+def detect_buy_month(bs_ws, max_row=200, max_col=60):
+    """Scans a style's Balance Sheet for a "Nov buy" / "Oct buy" / "Sep
+    buy" style phrase (any month, full name or abbreviation, any spacing/
+    punctuation/case) - this is how a style is marked as belonging to a
+    particular month's buy. A cell near a "BUYING TRACK"-labeled header
+    (the FR chart's own name for this same field) is checked first since
+    that is the most likely spot; failing that, the whole sheet is scanned
+    so this still works on a differently laid out Balance Sheet. Returns a
+    normalized "Oct buy" / "Nov buy" / ... string, or None if no such
+    phrase is found anywhere."""
+    last_row = min(max_row, bs_ws.max_row or 0)
+    last_col = min(max_col, bs_ws.max_column or 0)
+    track_label_cells = []
+    for r in range(1, last_row + 1):
+        for c in range(1, last_col + 1):
+            v = bs_ws.cell(row=r, column=c).value
+            if v is not None and "buying track" in str(v).strip().lower():
+                track_label_cells.append((r, c))
+
+    for (r, c) in track_label_cells:
+        for rr, cc in ((r, c + 1), (r + 1, c), (r, c)):
+            v = bs_ws.cell(row=rr, column=cc).value
+            if v is None:
+                continue
+            m = _MONTH_BUY_RE.search(str(v))
+            if m:
+                norm = _normalize_buy_month(m.group(1))
+                if norm:
+                    return f"{norm} buy"
+
+    for r in range(1, last_row + 1):
+        for c in range(1, last_col + 1):
+            v = bs_ws.cell(row=r, column=c).value
+            if v is None:
+                continue
+            m = _MONTH_BUY_RE.search(str(v))
+            if m:
+                norm = _normalize_buy_month(m.group(1))
+                if norm:
+                    return f"{norm} buy"
+    return None
+
+
+_NUMBERED_LINE_RE = re.compile(r'^\s*(\d+)\s*[\.\):]\s*')
+
+
+def append_remark_text(existing, addition):
+    """Combines `existing` (whatever is already in a REMARK cell - a
+    previous run's Balance-Sheet-pulled note, a hand-typed one, or both)
+    with `addition` (this run's new text for that same cell) WITHOUT ever
+    deleting `existing`: if `addition` is blank, or is already contained in
+    `existing` (so re-running this tool on an unchanged Balance Sheet never
+    piles up the same note twice), `existing` is returned unchanged;
+    otherwise `addition` is appended as a new line, and every line gets a
+    number (1., 2., ...) the moment there is more than one - so
+    manually-written content always stays visible instead of being
+    silently overwritten."""
+    addition = (addition or "").strip()
+    existing = (existing or "").strip()
+    if not addition:
+        return existing
+    if not existing:
+        return addition
+    if addition.lower() in existing.lower():
+        return existing
+    lines = [l for l in existing.split("\n") if l.strip()]
+    if lines and all(_NUMBERED_LINE_RE.match(l) for l in lines):
+        last_num = max(int(_NUMBERED_LINE_RE.match(l).group(1)) for l in lines)
+        return existing + f"\n{last_num + 1}. {addition}"
+    return f"1. {existing}\n2. {addition}"
 
 
 # --------------------------------------------------------------------------
@@ -1668,13 +1767,29 @@ def _extend_fresh_single_row_block(ws, block_start_row, new_end_row, grid_first_
             )
 
 
-def fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out, preserve_existing=False, prior_structured_count=0, prior_freeform_count=0, label_row=None):
+def fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out, preserve_existing=False, prior_structured_count=0, prior_freeform_count=0, label_row=None, buy_month=None):
     """Find the row block for `style_number` (freshly, since row positions
     may have shifted from earlier styles being grown) and write rows_out
     (a list of field->value dicts) into a bordered grid there, writing
     each field into its own mapped column (field_cols), growing the block
     if needed. Returns a dict with what happened, or None if the style
     wasn't found.
+
+    Every field except "remark" is always fully replaced with this run's
+    rows_out - garment quantities and the like do change between Balance
+    Sheet updates, so nothing here is ever left stale (preserve_existing/
+    prior_structured_count/prior_freeform_count below are now always
+    called with their default, inert values - see process() - and kept
+    only so an older caller signature still works). "remark" is the one
+    exception: see the note right above where it is written, further down
+    in this function - it only ever gains text, never loses it.
+
+    `buy_month`: a normalized "Oct buy" / "Nov buy" / ... string (from
+    detect_buy_month on this style's own Balance Sheet), or None. Tagged
+    onto the style's first row's REMARK only (not every line), so one FR
+    chart that combines several months' buys still shows, per style,
+    which month it belongs to - without repeating that tag on every trim
+    line.
 
     `preserve_existing`: when True, whatever is already sitting in the
     field_cols columns for this block (e.g. hand-typed trim notes from
@@ -1823,6 +1938,24 @@ def fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out, pres
         if block_start_row == old_block_end:
             _extend_fresh_single_row_block(ws, block_start_row, end_row, grid_first_col)
 
+    # REMARK is never simply overwritten like the other 7 fields (item
+    # through AWB#, which always get fully replaced with this run's fresh
+    # Balance Sheet data - garment quantities etc. do change between runs,
+    # so nothing stale should ever linger there). A REMARK cell can hold a
+    # hand-typed note that predates this run, or a note this tool itself
+    # wrote on an earlier run (a per-item note pulled from an earlier
+    # Balance Sheet, or a previously-added buy-month tag) - captured here,
+    # by row offset from the block's own top, BEFORE anything below clears
+    # or rewrites the grid, so it can be carried forward (never deleted,
+    # only added to - see append_remark_text) once the new rows are written.
+    remark_col = field_cols.get("remark")
+    prior_remarks = {}
+    if remark_col is not None:
+        for rr in range(start_row, end_row + 1):
+            v = ws.cell(row=rr, column=remark_col).value
+            if v is not None and str(v).strip() != "":
+                prior_remarks[rr - start_row] = str(v)
+
     # Clear out whatever currently occupies the trim grid columns for this
     # block: unmerge anything overlapping that area (an untouched single
     # column, or an already-widened empty grid from the cleanup pass).
@@ -1913,12 +2046,37 @@ def fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out, pres
             # highlight on a later Balance Sheet update doesn't keep
             # showing a stale color from an earlier run.
             fills = vals.get("fills") or {}
+            row_offset = rr - start_row
             for field, col in field_cols.items():
                 c = ws.cell(row=rr, column=col)
-                c.value = vals.get(field, "")
+                if field == "remark":
+                    # Never a plain overwrite like the other 7 fields: carry
+                    # forward whatever was already in this row's REMARK
+                    # (captured above, before anything was touched) and only
+                    # ADD this run's own text to it (see append_remark_text)
+                    # - a hand-typed note, or an earlier run's own note,
+                    # never gets silently erased by a later Balance Sheet
+                    # update. The buy-month tag (if this style's Balance
+                    # Sheet had one) is attached once, to the style's very
+                    # first row only, so it reads as one clear tag per style
+                    # instead of repeating on every trim line.
+                    combined = append_remark_text(prior_remarks.get(row_offset, ""), vals.get("remark") or "")
+                    if row_offset == 0 and buy_month:
+                        combined = append_remark_text(combined, buy_month)
+                    c.value = combined
+                else:
+                    c.value = vals.get(field, "")
                 c.border = border
                 c.font = font
-                c.alignment = align
+                if field == "remark" and c.value and "\n" in str(c.value):
+                    # A multi-line numbered REMARK (preserved note(s) + a
+                    # buy-month tag) reads top-to-bottom like the numbered
+                    # list it is - centering it vertically like every other,
+                    # normally one-line field would crowd/clip the first and
+                    # last lines against the row's own borders instead.
+                    c.alignment = Alignment(horizontal='left', vertical='top', wrap_text=True)
+                else:
+                    c.alignment = align
                 if field in ("needed_qty", "stock", "shipped_qty"):
                     # Plain counts, never dates - without this a cell can
                     # inherit a leftover date format (often copied from
@@ -1930,7 +2088,15 @@ def fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out, pres
                     c.fill = PatternFill(fill_type="solid", start_color=highlight, end_color=highlight)
                 else:
                     c.fill = PatternFill(fill_type=None)
-            ws.row_dimensions[rr].height = 50
+            row_height = 50
+            remark_value = ws.cell(row=rr, column=remark_col).value if remark_col is not None else None
+            if remark_value and "\n" in str(remark_value):
+                # Generously sized (and top-aligned above) for this chart's
+                # 20pt font with mixed Korean/English text, rather than a
+                # tight guess - a little extra blank space below the text
+                # reads far better than a clipped last line.
+                row_height = max(row_height, 46 * (str(remark_value).count("\n") + 1) + 25)
+            ws.row_dimensions[rr].height = row_height
             i += 1
 
     # Clear any leftover rows below the newly written data within this
@@ -2069,6 +2235,132 @@ def load_fr_layout_from_meta(meta_ws, sheet_name):
                 return {}
             return {k: int(v2) for k, v2 in data.items()}
     return {}
+
+
+# ---------------------------------------------------------------------------
+# floating image (plain embedded picture, NOT "Picture in Cell") position
+# preservation
+# ---------------------------------------------------------------------------
+# A plain picture (Excel Insert > Pictures, anchored to a cell range - by far
+# the most common way a SKETCH/style photo ends up on these charts) survives
+# an openpyxl load/save round trip on its own. What it does NOT survive is
+# ws.insert_rows/insert_cols: unlike merges and formulas (fixed above by
+# grow_block_insert_rows/insert_blank_row/safe_insert_cols), openpyxl never
+# touches a picture's anchor when rows or columns are inserted, so every time
+# a style's block grows, every picture at or below that point is silently
+# left pinned to its old absolute row while the real content around it moves
+# down - a few runs of growth later it ends up floating over the wrong
+# style, or (if enough rows have ever been removed/consolidated anywhere on
+# the sheet, which this tool never does but a manual Excel edit can) parked
+# far below all real content where it is effectively invisible. That is
+# exactly what gets reported as a photo "disappearing".
+#
+# Fixed the same way the rich-value pictures below are: capture which
+# style's block each picture sits in (and how far down from that block's own
+# top) before anything on the sheet changes, then re-anchor it at that same
+# offset from that style's block position afterwards - so every picture
+# tracks its own style, regardless of how much growth happened anywhere on
+# the sheet this run.
+
+
+def capture_floating_image_positions(ws, style_col):
+    """Returns a list of {"image": <openpyxl image>, "style": value|None,
+    "row_offset": int|None, "height": int|None} - one per picture in
+    ws._images that has a cell-based anchor. `style` is the style number
+    whose block (per enumerate_style_blocks, read fresh right now, before
+    this run changes anything) contains the picture's current anchor row;
+    None if the picture does not fall inside any style block at all - most
+    often a stray leftover from rows that were removed/consolidated at some
+    point without its picture being moved along. restore_floating_image_
+    positions below gives those a safe, visible home instead of leaving
+    them wherever they happen to be."""
+    images = getattr(ws, "_images", None)
+    if not images:
+        return []
+    blocks = enumerate_style_blocks(ws, style_col)
+    captured = []
+    for img in images:
+        anchor = getattr(img, "anchor", None)
+        frm = getattr(anchor, "_from", None) if anchor is not None else None
+        if frm is None or frm.row is None:
+            continue
+        excel_row = frm.row + 1  # anchor rows are 0-indexed
+        owner = None
+        offset = None
+        for style_value, start, end in blocks:
+            if start <= excel_row <= end:
+                owner = style_value
+                offset = excel_row - start
+                break
+        to = getattr(anchor, "to", None)
+        height = (to.row - frm.row) if (to is not None and to.row is not None) else None
+        captured.append({"image": img, "style": owner, "row_offset": offset, "height": height})
+    return captured
+
+
+def restore_floating_image_positions(ws, style_col, captured, log=None, styles_with_other_image=None):
+    """Re-anchors every picture capture_floating_image_positions found, at
+    the same row-offset from its owning style's block as before, using that
+    style's block position NOW (after all of this run's growth/rewrites) -
+    so a picture always stays with its own style instead of staying pinned
+    to an absolute row. A picture whose style can no longer be found (or
+    that was never inside any block to begin with) is given to the LAST
+    style block on the sheet that does not already have a picture of its
+    own, scanning backwards - `styles_with_other_image` (style numbers
+    already covered by a "Picture in Cell" rich-value photo - see
+    extract_richvalue_image_cells/resolve_image_style_owners - a second,
+    completely separate way a style can already have its own SKETCH photo
+    that this function has no other way of seeing) is treated as already
+    having one too, so an orphan is never dropped onto a style that
+    already has a photo through that other mechanism. A style with
+    neither kind of picture yet is used instead; if every style already
+    has one, the orphan is left exactly where it was and noted in `log`
+    (if given), so nothing is ever silently lost without the user finding
+    out."""
+    if not captured:
+        return
+    blocks = enumerate_style_blocks(ws, style_col)
+    block_by_style = {}
+    for style_value, start, end in blocks:
+        block_by_style.setdefault(style_value, start)
+
+    def place(item, new_start):
+        anchor = getattr(item["image"], "anchor", None)
+        frm = getattr(anchor, "_from", None) if anchor is not None else None
+        to = getattr(anchor, "to", None) if anchor is not None else None
+        if frm is None:
+            return
+        offset = item["row_offset"] if item["row_offset"] is not None else 0
+        new_from_row = new_start - 1 + offset
+        frm.row = new_from_row
+        if to is not None:
+            height = item["height"] if item["height"] is not None else 6
+            to.row = new_from_row + height
+
+    has_image = set(styles_with_other_image or [])
+    unresolved = []
+    for item in captured:
+        style = item["style"]
+        if style is not None and style in block_by_style:
+            place(item, block_by_style[style])
+            has_image.add(style)
+        else:
+            unresolved.append(item)
+
+    if unresolved and blocks:
+        candidates = [(sv, start) for sv, start, _ in reversed(blocks) if sv not in has_image]
+        for item in unresolved:
+            if candidates:
+                target_style, target_start = candidates.pop(0)
+                place(item, target_start)
+                has_image.add(target_style)
+                if log is not None:
+                    log.append(
+                        f"연결된 스타일을 찾지 못한 사진 1개를 스타일({target_style})의 "
+                        f"SKETCH 위치로 옮겼습니다 - 다른 스타일 사진이면 알려주세요."
+                    )
+            elif log is not None:
+                log.append("연결된 스타일을 찾지 못한 사진이 있어 원래 위치를 그대로 두었습니다 - 확인해주세요.")
 
 
 # ---------------------------------------------------------------------------
@@ -2453,7 +2745,7 @@ class EngineError(Exception):
     pass
 
 
-def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=None):
+def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=None, styles_with_cell_photo=None):
     """balance_sheets: list of openpyxl Workbook objects (one per style).
     Mutates fr_wb in place. Returns a list of per-style result dicts.
     `status` is always a machine-readable code (see STATUS_* constants),
@@ -2462,12 +2754,26 @@ def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=N
       - "no_style"                 - could not find style number in Balance Sheet
       - "no_trim_section"          - could not find GENERAL TRIM section
       - "style_not_found_in_fr"    - style not present in the FR chart
+
+    `styles_with_cell_photo`: style numbers that already have their own
+    "Picture in Cell" rich-value SKETCH photo (see resolve_image_style_
+    owners) - a second, separate way a style can already have a photo,
+    invisible to this function's own ws._images-based view. Passed along
+    so a stray plain picture never gets rescued onto a style that already
+    has a photo through that other mechanism. Safe to leave as None for a
+    file that doesn't use that feature at all.
     """
     ws = fr_wb[fr_sheet_name]
     meta_ws = get_or_create_meta_sheet(fr_wb)
     style_col, trim_col, banner_row, label_row, already_expanded, field_cols = find_fr_layout(ws, meta_ws)
     if style_col is None or trim_col is None:
         raise EngineError("fr_columns_not_found")
+
+    # Captured before anything on the sheet changes - see
+    # capture_floating_image_positions for why (openpyxl does not keep a
+    # plain embedded picture's anchor in sync with row/column insertion the
+    # way merges and formulas are kept in sync above).
+    captured_images = capture_floating_image_positions(ws, style_col)
 
     if not already_expanded:
         # Always builds in canonical order, so no reorder is needed after.
@@ -2506,32 +2812,28 @@ def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=N
             continue
 
         rows_out = extract_trim_rows(bs_ws, layout, split_keyword=split_keyword)
-        # The very first time this tool ever claims a given style's trim
-        # grid, anything already sitting there (hand-typed notes from
-        # before) is captured and preserved below the new rows rather
-        # than deleted; once claimed, later re-runs go back to a plain
-        # replace for the NEW-DATA rows so repeated processing doesn't
-        # stack up old output forever - but whatever got preserved on
-        # that first run keeps being carried forward on every run after
-        # it too, so it is never silently lost on a later re-run.
-        first_time = not is_style_claimed(meta_ws, style_number)
-        prior_structured, prior_freeform = (0, 0) if first_time else get_claimed_preserved_counts(meta_ws, style_number)
+        # Item through AWB# (every field except REMARK) is always fully
+        # replaced with what this Balance Sheet says right now - garment
+        # quantities and the like do change between buys, so nothing here
+        # is ever left stale from an earlier run or from hand-typed data
+        # that predates this tool. REMARK is the one field that only ever
+        # gains text (see fill_style_trim_grid / append_remark_text).
+        buy_month = detect_buy_month(bs_ws)
         res = fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out,
-                                    preserve_existing=first_time,
-                                    prior_structured_count=prior_structured,
-                                    prior_freeform_count=prior_freeform,
-                                    label_row=label_row)
+                                    preserve_existing=False,
+                                    prior_structured_count=0,
+                                    prior_freeform_count=0,
+                                    label_row=label_row,
+                                    buy_month=buy_month)
         if res is None:
             entry["status"] = "style_not_found_in_fr"
             results.append(entry)
             continue
-        mark_style_claimed(meta_ws, style_number,
-                            structured_count=res.get("rows_structured_preserved", 0),
-                            freeform_count=res.get("rows_freeform_preserved", 0))
         entry.update(res)
         entry["status"] = "ok"
         entry["lines"] = len(rows_out)
-        entry["preserved_existing"] = first_time and res.get("rows_preserved", 0) > 0
+        entry["preserved_existing"] = False
+        entry["buy_month"] = buy_month
         results.append(entry)
 
     # Runs every time (even on an already-expanded file), so it also
@@ -2568,5 +2870,12 @@ def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=N
     # the top while scrolling down through every style's rows - only
     # the rows are frozen, not any columns.
     ws.freeze_panes = ws.cell(row=label_row + 1, column=1).coordinate
+
+    # Re-anchor every plain embedded picture (SKETCH photos etc.) at the
+    # same offset from its own style's block as it had before any of this
+    # run's growth/rewrites happened - see capture_floating_image_positions
+    # above for why this cannot just be left to openpyxl.
+    restore_floating_image_positions(ws, style_col, captured_images, log=log,
+                                      styles_with_other_image=styles_with_cell_photo)
 
     return results

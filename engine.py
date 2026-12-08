@@ -51,7 +51,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-12-08.2"
+ENGINE_VERSION = "2026-12-08.4"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -3004,6 +3004,82 @@ def _worksheet_drawing_target(zf, ws_target):
     return None
 
 
+def restore_drawing_row_heights(original_row_heights, ws_after, style_col, anchors, drawing_owners):
+    """A floating image is pinned to absolute row positions, not to a
+    cell's content, so it has no idea `fill_style_trim_grid` normalizes
+    every trim-grid row it writes to this chart's standard ~50px height -
+    including rows the ORIGINAL file had deliberately made much taller
+    (160-350px) so a sketch/swatch photo floating over them would have
+    room to breathe. Flattening those rows makes the same picture (still
+    the same fixed pixel size) spill down into however many more rows it
+    now takes to cover that height, visually overlapping whatever the next
+    rows (often the next style's own block) now show. Unlike the drawing/
+    richvalue-image/pivot-cache fixes elsewhere in this file, this isn't
+    something openpyxl mishandles - it writes row heights perfectly fine
+    on its own - so the fix is simply to set each affected row's height
+    back to its ORIGINAL value, at its new (possibly grown/shifted)
+    position, before `fr_wb.save()` ever runs; there is nothing left for a
+    later raw-XML graft to repair. `original_row_heights` must be a plain
+    {row_number: height} snapshot taken from the ORIGINAL worksheet BEFORE
+    `process()` touches it - the live worksheet object cannot be reused
+    here since `process()` mutates it in place. A no-op when there are no
+    floating drawings at all."""
+    if not anchors or not drawing_owners or style_col is None:
+        return
+    by_index = {a["index"]: a for a in anchors}
+    blocks_after = enumerate_style_blocks(ws_after, style_col)
+    new_start_by_style = {}
+    for style_value, start, _end in blocks_after:
+        new_start_by_style.setdefault(style_value, start)
+
+    # A floating anchor's (row, rowOff) is relative to its OWN row's top
+    # edge, which Excel positions by summing every row ABOVE it - so
+    # restoring height only on the rows an anchor's own span literally
+    # covers isn't enough: the style's header row (never covered by any
+    # anchor's own span) and any plain "gap" row between the header and
+    # where the first picture starts both still count toward that sum.
+    # Leave either one flattened and the picture ends up sitting higher
+    # than it should relative to its own header text, overlapping it -
+    # exactly the same spill-over this function exists to prevent, just
+    # one row up instead of one row down. So for each style, the whole
+    # range from its block's very first row (offset 0, the header) through
+    # the lowest row any of its own anchors reaches gets its original
+    # height restored, not just the anchors' own rows.
+    max_offset_end_by_style = {}
+    for o in drawing_owners:
+        a = by_index.get(o["index"])
+        if a is None or a["from_row"] is None or o["style"] is None:
+            continue
+        span = o["row_span"] or 0
+        end_offset = (o["row_offset"] or 0) + span
+        cur = max_offset_end_by_style.get(o["style"])
+        if cur is None or end_offset > cur:
+            max_offset_end_by_style[o["style"]] = end_offset
+
+    orig_start_by_style = {}
+    for o in drawing_owners:
+        a = by_index.get(o["index"])
+        if a is None or a["from_row"] is None or o["style"] is None:
+            continue
+        orig_header_row = (a["from_row"] + 1) - (o["row_offset"] or 0)
+        if o["style"] not in orig_start_by_style:
+            orig_start_by_style[o["style"]] = orig_header_row
+
+    for style, max_end in max_offset_end_by_style.items():
+        if style not in new_start_by_style or style not in orig_start_by_style:
+            continue
+        new_start = new_start_by_style[style]
+        orig_start = orig_start_by_style[style]
+        for k in range(0, max_end + 1):
+            orig_h = original_row_heights.get(orig_start + k)
+            if orig_h is None:
+                continue
+            new_row = new_start + k
+            cur_h = ws_after.row_dimensions[new_row].height
+            if cur_h is None or cur_h < orig_h:
+                ws_after.row_dimensions[new_row].height = orig_h
+
+
 def extract_drawing_anchors(original_bytes, sheet_name):
     """Scans the ORIGINAL file's raw zip for a floating-drawing part (plain
     pictures and/or group shapes) attached to `sheet_name`. Returns
@@ -3139,9 +3215,22 @@ def graft_drawing_images(original_bytes, processed_bytes, sheet_name, drawing_ow
                     f"SKETCH 위치로 옮겼습니다 - 다른 스타일 사진이면 알려주세요."
                 )
         else:
+            # Leaving it at its literal original row (the old behaviour)
+            # assumed the table never grows - fine for a stray image that
+            # already sat safely below every style block in the ORIGINAL
+            # file, but once earlier styles grow (more trim lines added
+            # than the placeholder had room for), that same absolute row
+            # number can land right on top of a later style's own block,
+            # which is exactly what happened here: an orphan picture
+            # originally well past the last style block ended up sitting
+            # on the very next style's header the moment that style's
+            # neighbours grew. Parking it a few rows below the LAST style
+            # block's new (grown) position instead keeps it out of every
+            # style's way regardless of how much growth happened.
+            last_block_end = blocks[-1][2] if blocks else 0
+            new_from = last_block_end + 5
             if log is not None:
-                log.append("연결된 스타일을 찾지 못한 사진이 있어 원래 위치를 그대로 두었습니다 - 확인해주세요.")
-            continue
+                log.append("연결된 스타일을 찾지 못한 사진 1개를 표 맨 아래쪽으로 옮겨뒀습니다 - 확인해주세요.")
         new_to = (new_from + span) if span is not None else None
         new_rows_by_index[idx] = (new_from, new_to)
 

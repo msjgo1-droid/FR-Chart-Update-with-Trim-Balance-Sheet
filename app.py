@@ -247,6 +247,18 @@ if process_clicked:
             )
             drawing_owners = engine.resolve_drawing_image_owners(ws_pre, style_col_pre, drawing_anchors)
 
+            # A plain {row: height} snapshot, taken before process() touches
+            # anything - process() mutates ws_pre in place, so reading row
+            # heights off that same worksheet object AFTER it runs would
+            # just show the new, already-flattened values, not the
+            # originals this chart's floating images were actually sized
+            # for. Used below to put back whatever height each
+            # image-bearing row originally had, after process() has grown/
+            # moved that style's block around.
+            original_row_heights = {
+                r: rd.height for r, rd in ws_pre.row_dimensions.items() if rd.height is not None
+            }
+
             bs_wbs = []
             for f in bs_files:
                 f.seek(0)
@@ -256,6 +268,16 @@ if process_clicked:
             styles_with_cell_photo = {o["style_number"] for o in image_owners}
             results = engine.process(fr_wb, fr_sheet_name, bs_wbs, split_keyword=split_keyword,
                                       log=proc_log, styles_with_cell_photo=styles_with_cell_photo)
+
+            # fill_style_trim_grid has no idea a picture floats over some of
+            # the rows it just normalized to this chart's standard height -
+            # put back each such row's ORIGINAL (often much taller) height
+            # now, while it's still a plain openpyxl worksheet edit and not
+            # yet-saved bytes, so the picture doesn't end up visually
+            # spilling into the rows below it.
+            engine.restore_drawing_row_heights(
+                original_row_heights, fr_wb[fr_sheet_name], style_col_pre, drawing_anchors, drawing_owners
+            )
 
             buf = io.BytesIO()
             fr_wb.save(buf)

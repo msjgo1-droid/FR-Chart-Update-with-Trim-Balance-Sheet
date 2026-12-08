@@ -51,7 +51,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-12-08.1"
+ENGINE_VERSION = "2026-12-08.2"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -512,6 +512,16 @@ def _style_number_key(v):
         return None
     m = re.match(r'\s*(\d+)', s)
     if m:
+        # A letter immediately after the digits, with no separator at all
+        # (e.g. "1187345A"), is a DIFFERENT, distinct style identifier -
+        # a running-change/alternate-colorway variant of style 1187345,
+        # never the same style with a note attached - so this must never
+        # collapse the two together. A real process note always has at
+        # least a space/newline/punctuation before its own text (e.g.
+        # "1181432\n\n\nSCREEN PRINTED"), which this still matches fine.
+        rest = s[m.end():]
+        if rest[:1].isalpha():
+            return None
         return str(int(m.group(1)))
     return None
 
@@ -2714,19 +2724,65 @@ def graft_richvalue_images(original_bytes, processed_bytes, sheet_name, owners, 
     richdata_parts = sorted(n for n in orig_names if n.startswith("xl/richData/"))
     media_parts = set()
     rels_name = "xl/richData/_rels/richValueRel.xml.rels"
+    rels_text_orig = None
     if rels_name in orig_names:
-        rels_xml = ET.fromstring(orig_zip.read(rels_name))
+        rels_text_orig = orig_zip.read(rels_name).decode("utf-8")
+        rels_xml = ET.fromstring(rels_text_orig)
         for rel in rels_xml.iter(f"{_PKG_REL_NS}Relationship"):
             tgt = (rel.get("Target") or "").replace("../", "")
             if not tgt.startswith("xl/"):
                 tgt = "xl/" + tgt
             media_parts.add(tgt)
 
-    parts_to_copy = [p for p in (richdata_parts + sorted(media_parts) + ["xl/metadata.xml"])
-                      if p in orig_names]
-
     proc_zip_in = zipfile.ZipFile(io.BytesIO(processed_bytes))
     proc_names = set(proc_zip_in.namelist())
+
+    # openpyxl's own save always renumbers whatever floating-drawing media
+    # IT recognizes starting fresh at image1.png, regardless of what the
+    # original file called its own media - so an original richvalue media
+    # filename like "xl/media/image1.png" colliding with something
+    # openpyxl's save already wrote under that exact same name is the
+    # COMMON case whenever a sheet has both Picture-in-Cell photos and
+    # ordinary floating pictures, not a rare edge case. Skipping the copy
+    # on a name match (the old behaviour) silently left openpyxl's
+    # unrelated image sitting under that name forever, while
+    # richValueRel.xml.rels still pointed at it - so every cell photo
+    # quietly turned into whatever other picture happened to land on the
+    # same filename. Each richvalue media file now always gets its own
+    # guaranteed-fresh name instead (mirroring graft_drawing_images'
+    # fresh_media_name approach below), and richValueRel.xml.rels is
+    # rewritten to point at the new names.
+    used_media_paths = set(proc_names)
+
+    def _fresh_richvalue_media_name(ext):
+        i = 1
+        while f"xl/media/image{i}.{ext}" in used_media_paths:
+            i += 1
+        name = f"xl/media/image{i}.{ext}"
+        used_media_paths.add(name)
+        return name
+
+    media_rename = {}  # original "xl/media/imageN.ext" -> fresh "xl/media/imageM.ext"
+    for orig_media_path in sorted(media_parts):
+        if orig_media_path not in orig_names:
+            continue
+        ext = orig_media_path.rsplit(".", 1)[-1] if "." in orig_media_path else "png"
+        media_rename[orig_media_path] = _fresh_richvalue_media_name(ext)
+
+    if rels_text_orig is not None and media_rename:
+        rels_text_rewritten = rels_text_orig
+        for orig_media_path, new_media_path in media_rename.items():
+            old_target = "../" + orig_media_path[len("xl/"):]
+            new_target = "../" + new_media_path[len("xl/"):]
+            rels_text_rewritten = rels_text_rewritten.replace(
+                f'Target="{old_target}"', f'Target="{new_target}"'
+            )
+    else:
+        rels_text_rewritten = rels_text_orig
+
+    non_media_richdata_parts = [p for p in richdata_parts if p not in media_parts]
+    parts_to_copy = [p for p in (non_media_richdata_parts + ["xl/metadata.xml"])
+                      if p in orig_names]
 
     # ---- [Content_Types].xml ----
     ct_xml = proc_zip_in.read("[Content_Types].xml").decode("utf-8")
@@ -2803,7 +2859,12 @@ def graft_richvalue_images(original_bytes, processed_bytes, sheet_name, owners, 
         for part in parts_to_copy:
             if part in proc_names:
                 continue
-            zout.writestr(part, orig_zip.read(part))
+            data = orig_zip.read(part)
+            if part == rels_name and rels_text_rewritten is not None:
+                data = rels_text_rewritten.encode("utf-8")
+            zout.writestr(part, data)
+        for orig_media_path, new_media_path in media_rename.items():
+            zout.writestr(new_media_path, orig_zip.read(orig_media_path))
 
     final_bytes = out_buf.getvalue()
 

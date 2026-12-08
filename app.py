@@ -261,6 +261,14 @@ if process_clicked:
             fr_wb.save(buf)
             processed_bytes = buf.getvalue()
 
+            # Pivot caches are yet another thing openpyxl cannot reliably
+            # round-trip (a file with more than one can come out with a
+            # scrambled/missing pivotCacheRecords link) - this tool never
+            # touches pivot tables at all, so the fix is simply to put the
+            # ORIGINAL file's pivot caches back, bypassing openpyxl's own
+            # handling of them entirely. A no-op for a file with none.
+            processed_bytes = engine.graft_pivot_caches(original_bytes, processed_bytes)
+
             if image_owners:
                 processed_bytes, _img_info = engine.graft_richvalue_images(
                     original_bytes, processed_bytes, fr_sheet_name,

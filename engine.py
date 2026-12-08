@@ -41,6 +41,7 @@ import copy
 import colorsys
 import zipfile
 import datetime
+import posixpath
 import xml.etree.ElementTree as ET
 from openpyxl.utils import get_column_letter, column_index_from_string
 from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
@@ -50,7 +51,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-12-01.3"
+ENGINE_VERSION = "2026-12-08.1"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -3157,6 +3158,178 @@ class EngineError(Exception):
     """Raised with a status code (not a human message) so the caller (the
     Streamlit app) can localize it."""
     pass
+
+
+# ---------------------------------------------------------------------------
+# pivot caches - yet another part openpyxl cannot round-trip reliably
+# ---------------------------------------------------------------------------
+# A workbook with more than one pivot cache can come out of an openpyxl
+# save with two different pivotCacheDefinitionN.xml.rels files pointing at
+# the SAME (or a now-missing) pivotCacheRecords part, and the cacheId that
+# workbook.xml's <pivotCaches> list pairs with each definition can even get
+# swapped between two of them - confirmed with a plain load+save of the
+# user's own file, no other processing involved. This tool never reads or
+# changes pivot tables/caches at all, so the only safe fix (same idea as
+# the drawing-image one above) is to bypass openpyxl's handling of the
+# whole subsystem and re-attach the ORIGINAL file's pivot caches instead.
+
+def _parse_pivot_caches(zf):
+    """Returns [(cacheId, definition_part_path), ...] for every
+    workbook-level pivot cache in an open zipfile.ZipFile, read from
+    xl/workbook.xml + xl/_rels/workbook.xml.rels - independent of
+    whatever relationship ids either file happens to use, since those are
+    only ever local to one copy of the workbook and never meaningfully
+    comparable between an original file and a processed one."""
+    names = set(zf.namelist())
+    if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+        return []
+    wb_xml = ET.fromstring(zf.read("xl/workbook.xml"))
+    rels_xml = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+    rid_to_target = {}
+    for rel in rels_xml.iter(f"{_PKG_REL_NS}Relationship"):
+        rid_to_target[rel.get("Id")] = rel.get("Target")
+    pcs = wb_xml.find(f"{_XML_NS}pivotCaches")
+    if pcs is None:
+        return []
+    out = []
+    for pc in pcs.findall(f"{_XML_NS}pivotCache"):
+        cache_id = pc.get("cacheId")
+        rid = pc.get(f"{_REL_DOC_NS}id")
+        target = rid_to_target.get(rid)
+        if cache_id is None or not target:
+            continue
+        resolved = posixpath.normpath(posixpath.join("xl", target.lstrip("/")))
+        out.append((cache_id, resolved))
+    return out
+
+
+def graft_pivot_caches(original_bytes, processed_bytes):
+    """Re-attaches the ORIGINAL file's pivot caches (same cacheId -> own
+    definition/records mapping, same bytes, nothing recomputed) onto
+    `processed_bytes`, under freshly-picked relationship ids so there is
+    no risk of colliding with whatever openpyxl's own save already
+    assigned elsewhere. A no-op (returns `processed_bytes` unchanged) when
+    the original file has no pivot caches at all - the normal case, and
+    safe to call on every file for that reason."""
+    orig_zip = zipfile.ZipFile(io.BytesIO(original_bytes))
+    pivot_caches = _parse_pivot_caches(orig_zip)
+    if not pivot_caches:
+        return processed_bytes
+    orig_names = set(orig_zip.namelist())
+
+    proc_zip_in = zipfile.ZipFile(io.BytesIO(processed_bytes))
+    proc_names = set(proc_zip_in.namelist())
+
+    parts_to_copy = {}
+    for _cache_id, def_target in pivot_caches:
+        if def_target in orig_names:
+            parts_to_copy[def_target] = orig_zip.read(def_target)
+        def_dir, def_file = def_target.rsplit("/", 1)
+        def_rels = f"{def_dir}/_rels/{def_file}.rels"
+        if def_rels not in orig_names:
+            continue
+        parts_to_copy[def_rels] = orig_zip.read(def_rels)
+        rels_xml = ET.fromstring(orig_zip.read(def_rels))
+        for rel in rels_xml.iter(f"{_PKG_REL_NS}Relationship"):
+            tgt = rel.get("Target") or ""
+            resolved = posixpath.normpath(posixpath.join(def_dir, tgt))
+            if resolved in orig_names:
+                parts_to_copy[resolved] = orig_zip.read(resolved)
+
+    # Whatever openpyxl itself wrote under xl/pivotCache/ that ISN'T part
+    # of the restored set is a leftover from its own broken renumbering -
+    # dropped rather than carried over, since nothing will reference it
+    # once the relationships below are rebuilt from scratch.
+    drop_paths = {p for p in proc_names if p.startswith("xl/pivotCache/")} - set(parts_to_copy)
+
+    wb_rels_xml_str = proc_zip_in.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+    wb_rels_xml_str = re.sub(
+        r'<Relationship [^>]*Type="[^"]*relationships/pivotCacheDefinition"[^>]*/>',
+        "", wb_rels_xml_str,
+    )
+    existing_ids = set(re.findall(r'Id="(rId\d+)"', wb_rels_xml_str))
+    next_id_num = [1]
+
+    def fresh_rid():
+        while f"rId{next_id_num[0]}" in existing_ids:
+            next_id_num[0] += 1
+        rid = f"rId{next_id_num[0]}"
+        existing_ids.add(rid)
+        return rid
+
+    cache_id_to_rid = {}
+    rel_additions = []
+    for cache_id, def_target in pivot_caches:
+        rid = fresh_rid()
+        cache_id_to_rid[cache_id] = rid
+        rel_additions.append(
+            f'<Relationship Id="{rid}" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotCacheDefinition" '
+            f'Target="{def_target[len("xl/"):]}"/>'
+        )
+    wb_rels_xml_str = wb_rels_xml_str.replace(
+        "</Relationships>", "".join(rel_additions) + "</Relationships>"
+    )
+
+    wb_xml_str = proc_zip_in.read("xl/workbook.xml").decode("utf-8")
+    # The root <workbook> element doesn't necessarily declare xmlns:r
+    # itself (openpyxl's own output never does) - every other r:id-
+    # bearing element in this same file (e.g. <sheet>) declares it
+    # inline instead, so each <pivotCache> does too, rather than risking
+    # an "unbound prefix" parse error.
+    new_pivot_caches_xml = "<pivotCaches>" + "".join(
+        '<pivotCache xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
+        f'cacheId="{cache_id}" r:id="{cache_id_to_rid[cache_id]}"/>'
+        for cache_id, _def_target in pivot_caches
+    ) + "</pivotCaches>"
+    if re.search(r"<pivotCaches>.*?</pivotCaches>", wb_xml_str, flags=re.DOTALL):
+        wb_xml_str = re.sub(
+            r"<pivotCaches>.*?</pivotCaches>", new_pivot_caches_xml, wb_xml_str, count=1, flags=re.DOTALL,
+        )
+    else:
+        # openpyxl dropped the element entirely - insert it right after
+        # </sheets>, the canonical position in the schema.
+        wb_xml_str = re.sub(r"(</sheets>)", r"\1" + new_pivot_caches_xml, wb_xml_str, count=1)
+
+    ct_xml = proc_zip_in.read("[Content_Types].xml").decode("utf-8")
+    orig_ct_xml = orig_zip.read("[Content_Types].xml").decode("utf-8")
+    ct_additions = []
+    for part in parts_to_copy:
+        if not part.endswith(".xml") or part.endswith(".rels"):
+            continue
+        part_name = "/" + part
+        if f'PartName="{part_name}"' in ct_xml:
+            continue
+        m = re.search(r'<Override PartName="' + re.escape(part_name) + r'"[^>]*/>', orig_ct_xml)
+        if m:
+            ct_additions.append(m.group(0))
+    if ct_additions:
+        ct_xml = ct_xml.replace("</Types>", "".join(ct_additions) + "</Types>")
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in proc_zip_in.infolist():
+            if item.filename in drop_paths:
+                continue
+            data = proc_zip_in.read(item.filename)
+            if item.filename == "xl/_rels/workbook.xml.rels":
+                data = wb_rels_xml_str.encode("utf-8")
+            elif item.filename == "xl/workbook.xml":
+                data = wb_xml_str.encode("utf-8")
+            elif item.filename == "[Content_Types].xml":
+                data = ct_xml.encode("utf-8")
+            elif item.filename in parts_to_copy:
+                data = parts_to_copy[item.filename]
+            zout.writestr(item, data)
+        for path, data in parts_to_copy.items():
+            if path not in proc_names:
+                zout.writestr(path, data)
+
+    final_bytes = out_buf.getvalue()
+    problems = _validate_xlsx_zip_structure(final_bytes)
+    if problems:
+        raise EngineError("pivotcache_graft_produced_invalid_zip: " + "; ".join(problems))
+    return final_bytes
 
 
 def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=None, styles_with_cell_photo=None):

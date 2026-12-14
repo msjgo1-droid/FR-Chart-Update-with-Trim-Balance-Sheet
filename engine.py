@@ -51,7 +51,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-12-08.4"
+ENGINE_VERSION = "2026-12-14.1"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -3533,7 +3533,13 @@ def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=N
     # already_expanded-detection note on find_fr_layout above.
     save_fr_layout_to_meta(meta_ws, ws.title, field_cols)
 
-    results = []
+    # First pass: just read each Balance Sheet's own style number and trim
+    # rows - nothing is written to the FR chart yet, because several
+    # Balance Sheets can legitimately share the SAME style number (e.g.
+    # separate Oct-buy and Nov-buy files for one PI), and those need to be
+    # combined into ONE write for that style - see the grouping step right
+    # below for why.
+    parsed = []  # [(entry_dict, data_or_None), ...] in original upload order
     for bs_wb in balance_sheets:
         bs_ws = bs_wb.worksheets[0]
         style_number = get_style_number(bs_ws)
@@ -3541,37 +3547,104 @@ def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=N
         entry = {"sheet": bs_ws.title, "style": style_number}
         if style_number is None:
             entry["status"] = "no_style"
-            results.append(entry)
+            parsed.append((entry, None))
             continue
         if layout is None:
             entry["status"] = "no_trim_section"
-            results.append(entry)
+            parsed.append((entry, None))
+            continue
+        rows_out = extract_trim_rows(bs_ws, layout, split_keyword=split_keyword)
+        buy_month = detect_buy_month(bs_ws)
+        parsed.append((entry, {"style": style_number, "rows_out": rows_out, "buy_month": buy_month}))
+
+    # Group Balance Sheets that resolve to the same style (by the same
+    # leading-number key used to match them against the FR chart, so
+    # "1187313" from one file and "1187313" from another always group
+    # together regardless of int/str or incidental whitespace), preserving
+    # the order each style first appears in. fill_style_trim_grid always
+    # fully replaces a style's existing Item-through-AWB# rows on every
+    # call (by design, so a later re-run of the SAME Balance Sheet never
+    # piles up duplicate rows) - calling it once per Balance Sheet for a
+    # style that has more than one in this run would therefore have each
+    # later call silently wipe out the previous call's rows instead of
+    # combining them. Grouping first lets every Balance Sheet for a style
+    # be combined into a single call instead.
+    style_groups = {}
+    style_order = []
+    for entry, data in parsed:
+        if data is None:
+            continue
+        key = _style_number_key(data["style"])
+        if key is None:
+            key = data["style"]
+        if key not in style_groups:
+            style_groups[key] = []
+            style_order.append(key)
+        style_groups[key].append((entry, data))
+
+    for key in style_order:
+        members = style_groups[key]
+        style_number = members[0][1]["style"]
+
+        if len(members) == 1:
+            # The common case: exactly one Balance Sheet for this style -
+            # unchanged from before.
+            entry, data = members[0]
+            res = fill_style_trim_grid(ws, style_col, field_cols, style_number, data["rows_out"],
+                                        preserve_existing=False,
+                                        prior_structured_count=0,
+                                        prior_freeform_count=0,
+                                        label_row=label_row,
+                                        buy_month=data["buy_month"])
+            if res is None:
+                entry["status"] = "style_not_found_in_fr"
+                continue
+            entry.update(res)
+            entry["status"] = "ok"
+            entry["lines"] = len(data["rows_out"])
+            entry["preserved_existing"] = False
+            entry["buy_month"] = data["buy_month"]
             continue
 
-        rows_out = extract_trim_rows(bs_ws, layout, split_keyword=split_keyword)
-        # Item through AWB# (every field except REMARK) is always fully
-        # replaced with what this Balance Sheet says right now - garment
-        # quantities and the like do change between buys, so nothing here
-        # is ever left stale from an earlier run or from hand-typed data
-        # that predates this tool. REMARK is the one field that only ever
-        # gains text (see fill_style_trim_grid / append_remark_text).
-        buy_month = detect_buy_month(bs_ws)
-        res = fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out,
+        # Several Balance Sheets for this one style: stack all of their
+        # trim rows together, in upload order, into a single combined
+        # list, then write that once. fill_style_trim_grid's own
+        # `buy_month` argument only ever tags the very first row of the
+        # WHOLE block - fine for a single Balance Sheet, but it would
+        # credit only whichever one happens to land first here and leave
+        # every other member's buy untagged. So each member's OWN first
+        # row is tagged with its OWN buy month (append_remark_text, same
+        # helper fill_style_trim_grid itself uses) before stacking, and
+        # the combined call is then made with buy_month=None so it is
+        # never tagged a second time.
+        combined_rows = []
+        for entry, data in members:
+            rows_out = data["rows_out"]
+            if rows_out and data["buy_month"]:
+                rows_out = list(rows_out)
+                first = dict(rows_out[0])
+                first["remark"] = append_remark_text(first.get("remark") or "", data["buy_month"])
+                rows_out[0] = first
+            combined_rows.extend(rows_out)
+
+        res = fill_style_trim_grid(ws, style_col, field_cols, style_number, combined_rows,
                                     preserve_existing=False,
                                     prior_structured_count=0,
                                     prior_freeform_count=0,
                                     label_row=label_row,
-                                    buy_month=buy_month)
-        if res is None:
-            entry["status"] = "style_not_found_in_fr"
-            results.append(entry)
-            continue
-        entry.update(res)
-        entry["status"] = "ok"
-        entry["lines"] = len(rows_out)
-        entry["preserved_existing"] = False
-        entry["buy_month"] = buy_month
-        results.append(entry)
+                                    buy_month=None)
+        for entry, data in members:
+            if res is None:
+                entry["status"] = "style_not_found_in_fr"
+                continue
+            entry.update(res)
+            entry["status"] = "ok"
+            entry["lines"] = len(data["rows_out"])
+            entry["preserved_existing"] = False
+            entry["buy_month"] = data["buy_month"]
+            entry["combined_with_others"] = True
+
+    results = [entry for entry, _ in parsed]
 
     # Runs every time (even on an already-expanded file), so it also
     # retroactively cleans up styles left over from earlier runs.

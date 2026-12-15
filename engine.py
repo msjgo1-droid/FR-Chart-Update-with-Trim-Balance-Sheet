@@ -51,7 +51,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-12-14.1"
+ENGINE_VERSION = "2026-12-15.1"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -523,6 +523,62 @@ def _style_number_key(v):
         if rest[:1].isalpha():
             return None
         return str(int(m.group(1)))
+    return None
+
+
+def _style_cell_tokens(v):
+    """Splits a STYLE NO cell's value into its individual style-number
+    tokens. Almost always just one token (a plain single-style cell, with
+    or without its own trailing process note) - but a block can be a
+    deliberately MERGED one that a person built by hand to cover more than
+    one real style at once (e.g. an Asia-fit base style and its Global-fit
+    "A" running-change variant, written together as "1188870/1188870A" or
+    "1187345/\n1187345A"), so this also splits on "/" and newlines (the
+    only separators ever used for that) and returns every non-empty piece,
+    each still exactly as typed."""
+    if v is None:
+        return []
+    parts = re.split(r'[/\n]+', str(v))
+    return [p for p in (p.strip() for p in parts) if p]
+
+
+def _style_value_matches(v, style_number, want_key):
+    """One tier of the match a STYLE NO cell's raw value `v` can satisfy
+    against a Balance Sheet's own `style_number` (`want_key` is
+    `_style_number_key(style_number)`, computed once by the caller) -
+    factored out so both the single-cell check and the split-apart-a-
+    merged-cell check (see _style_cell_tokens) use the exact same rules."""
+    if v is None:
+        return False
+    if v == style_number or (isinstance(v, (int, float)) and isinstance(style_number, (int, float)) and v == style_number):
+        return True
+    if str(v).strip() == str(style_number).strip():
+        return True
+    # A "SEEDING & SPECIAL" style block often has more than just the bare
+    # number in its STYLE NO cell (a process note on its own line below
+    # it, e.g. "1181432\n\n\nSCREEN PRINTED") - matched by leading number
+    # only, never requiring the rest of the cell to match too (see
+    # _style_number_key).
+    if want_key is not None and _style_number_key(v) == want_key:
+        return True
+    return False
+
+
+def _find_style_row(ws, style_col, style_number):
+    """Read-only search for the row holding `style_number` in `style_col`
+    - the same matching rules fill_style_trim_grid's own row-finding loop
+    uses (including the merged-cell "1188870/1188870A" case below), but
+    without writing anything. Used by process() to decide, BEFORE any
+    style is actually written, which Balance Sheets resolve to the exact
+    same block - see process()'s own grouping step for why that matters."""
+    want_key = _style_number_key(style_number)
+    for r in range(1, ws.max_row + 1):
+        v = ws.cell(row=r, column=style_col).value
+        if _style_value_matches(v, style_number, want_key):
+            return r
+        if v is not None and ("/" in str(v) or "\n" in str(v)):
+            if any(_style_value_matches(tok, style_number, want_key) for tok in _style_cell_tokens(v)):
+                return r
     return None
 
 
@@ -1962,20 +2018,20 @@ def fill_style_trim_grid(ws, style_col, field_cols, style_number, rows_out, pres
     want_key = _style_number_key(style_number)
     for r in range(1, ws.max_row + 1):
         v = ws.cell(row=r, column=style_col).value
-        if v == style_number or (isinstance(v, (int, float)) and isinstance(style_number, (int, float)) and v == style_number):
+        if _style_value_matches(v, style_number, want_key):
             target_row = r
             break
-        if v is not None and str(v).strip() == str(style_number).strip():
-            target_row = r
-            break
-        # A "SEEDING & SPECIAL" style block often has more than just the
-        # bare number in its STYLE NO cell (a process note on its own
-        # line below it, e.g. "1181432\n\n\nSCREEN PRINTED") - matched by
-        # leading number only, never requiring the rest of the cell to
-        # match too (see _style_number_key).
-        if want_key is not None and _style_number_key(v) == want_key:
-            target_row = r
-            break
+        # A block can also be a deliberately MERGED one a person built by
+        # hand to cover more than one real style at once (e.g. an
+        # Asia-fit base style and its Global-fit "A" variant combined
+        # into one row, written as "1188870/1188870A") - split it apart
+        # and match each piece the same way, so either style's own
+        # Balance Sheet finds this same shared block (see
+        # _style_cell_tokens).
+        if v is not None and ("/" in str(v) or "\n" in str(v)):
+            if any(_style_value_matches(tok, style_number, want_key) for tok in _style_cell_tokens(v)):
+                target_row = r
+                break
     if target_row is None:
         return None
 
@@ -3557,30 +3613,39 @@ def process(fr_wb, fr_sheet_name, balance_sheets, split_keyword="hangtag", log=N
         buy_month = detect_buy_month(bs_ws)
         parsed.append((entry, {"style": style_number, "rows_out": rows_out, "buy_month": buy_month}))
 
-    # Group Balance Sheets that resolve to the same style (by the same
-    # leading-number key used to match them against the FR chart, so
-    # "1187313" from one file and "1187313" from another always group
-    # together regardless of int/str or incidental whitespace), preserving
-    # the order each style first appears in. fill_style_trim_grid always
-    # fully replaces a style's existing Item-through-AWB# rows on every
-    # call (by design, so a later re-run of the SAME Balance Sheet never
-    # piles up duplicate rows) - calling it once per Balance Sheet for a
-    # style that has more than one in this run would therefore have each
-    # later call silently wipe out the previous call's rows instead of
-    # combining them. Grouping first lets every Balance Sheet for a style
-    # be combined into a single call instead.
+    # Group Balance Sheets that resolve to the SAME physical block in the
+    # FR chart, preserving the order each block is first reached. Grouping
+    # by the row each Balance Sheet's own style number actually resolves
+    # to (via _find_style_row, read-only, against the still-untouched
+    # sheet) - rather than by the style numbers' own text - is what makes
+    # this also work for a block a person built by hand to cover more
+    # than one real style at once (e.g. "1188870/1188870A", an Asia-fit
+    # base style merged with its Global-fit "A" variant): those two
+    # Balance Sheets' style numbers don't share a key by themselves, but
+    # both resolve to that one same row, which is what actually matters
+    # here. fill_style_trim_grid always fully replaces a style's existing
+    # Item-through-AWB# rows on every call (by design, so a later re-run
+    # of the SAME Balance Sheet never piles up duplicate rows) - calling
+    # it once per Balance Sheet for a block that has more than one in
+    # this run would therefore have each later call silently wipe out the
+    # previous call's rows instead of combining them. Grouping first lets
+    # every Balance Sheet for a block be combined into a single call
+    # instead. A style number that resolves to no row at all is reported
+    # now (nothing left to group it with) instead of being handed to
+    # fill_style_trim_grid only to fail there the same way.
     style_groups = {}
     style_order = []
     for entry, data in parsed:
         if data is None:
             continue
-        key = _style_number_key(data["style"])
-        if key is None:
-            key = data["style"]
-        if key not in style_groups:
-            style_groups[key] = []
-            style_order.append(key)
-        style_groups[key].append((entry, data))
+        row = _find_style_row(ws, style_col, data["style"])
+        if row is None:
+            entry["status"] = "style_not_found_in_fr"
+            continue
+        if row not in style_groups:
+            style_groups[row] = []
+            style_order.append(row)
+        style_groups[row].append((entry, data))
 
     for key in style_order:
         members = style_groups[key]

@@ -51,7 +51,7 @@ from openpyxl.styles import Border, Side, Font, Alignment, PatternFill
 # Streamlit app is actually running this exact copy of engine.py, or an
 # older one left over from before a replaced file - a mismatch here has
 # been the cause of several rounds of "I already fixed that" confusion.
-ENGINE_VERSION = "2026-12-15.1"
+ENGINE_VERSION = "2026-12-22.1"
 
 CELL_REF_RE = re.compile(r'(\$?)([A-Za-z]{1,3})(\$?)(\d+)')
 
@@ -2680,6 +2680,44 @@ def resolve_image_style_owners(ws, style_col, image_cells):
         o["style_number"] = style_number
         owners.append(o)
     return owners
+
+
+def detect_duplicate_cell_photos(image_owners):
+    """A cell's `vm` attribute is a direct 1-based index into the workbook's
+    valueMetadata list - two cells sharing the exact same `vm` value are not
+    a coincidence, they point at the literal same rich-value record, and
+    therefore the literal same underlying picture (confirmed by tracing
+    metadata.xml -> rdrichvalue.xml -> richValueRel.xml -> the media part by
+    hand on a real file: two different styles' SKETCH cells both carrying
+    vm="7" turned out to both resolve to the same xl/media/imageN.png).
+    This is never something this tool's own processing can cause - it only
+    ever reads this attribute, never assigns a fresh one - so it has to
+    already be sitting in the FR chart's own saved state, almost always
+    from copying one style's whole row as a starting template for a new
+    style in Excel and forgetting to replace that row's own photo. Because
+    the tool faithfully preserves whatever `vm` a cell already has, a chart
+    with this problem keeps showing the wrong (shared) photo for one of the
+    two styles on every single run, regardless of which Balance Sheet gets
+    combined that time - which is exactly why it can look like "the picture
+    keeps going to the wrong style no matter what I upload".
+
+    Returns [(vm, [style_number, ...]), ...] - one entry per `vm` value
+    shared by 2 or more DIFFERENT styles' cells (styles repeated only
+    because one style has several Balance Sheets this run are not
+    duplicates of each other and are collapsed to one). [] when every
+    picture's `vm` is unique to its own style, the normal/healthy case."""
+    by_vm = {}
+    for o in image_owners:
+        by_vm.setdefault(o["vm"], []).append(o["style_number"])
+    dupes = []
+    for vm, styles in by_vm.items():
+        uniq = []
+        for s in styles:
+            if s not in uniq:
+                uniq.append(s)
+        if len(uniq) > 1:
+            dupes.append((vm, uniq))
+    return dupes
 
 
 def _col_letters_to_num(col):

@@ -235,6 +235,20 @@ if process_clicked:
             image_cells = engine.extract_richvalue_image_cells(original_bytes, fr_sheet_name)
             image_owners = engine.resolve_image_style_owners(ws_pre, style_col_pre, image_cells)
 
+            # Two different styles' SKETCH cells can already point at the
+            # exact same underlying picture in the FR chart ITSELF, before
+            # this tool touches anything - almost always from copying one
+            # style's whole row as a template for a new style in Excel and
+            # forgetting to swap that row's own photo. This tool only ever
+            # reads/preserves that reference, so it cannot create this, but
+            # it also cannot fix it (it has no way to know which style's
+            # photo is the "right" one) - every run just faithfully
+            # reproduces whichever style ends up showing the other one's
+            # picture, regardless of which Balance Sheet gets combined that
+            # time. Flagging it here so it is caught instead of looking
+            # like a new, random bug each time.
+            duplicate_cell_photos = engine.detect_duplicate_cell_photos(image_owners)
+
             # Plain/grouped floating pictures (not Picture-in-Cell) are
             # ALSO captured from the raw original file before anything
             # touches it - openpyxl silently drops a picture out of any
@@ -265,6 +279,16 @@ if process_clicked:
                 bs_wbs.append(openpyxl.load_workbook(io.BytesIO(f.read()), data_only=True))
 
             proc_log = []
+            for vm, styles in duplicate_cell_photos:
+                style_list = ", ".join(str(s) for s in styles)
+                proc_log.append(
+                    f"스타일 {style_list}의 SKETCH 사진이 전부 똑같은 사진 1장을 "
+                    f"가리키고 있습니다 (엑셀에서 기존 스타일 행을 복사해서 새 스타일을 "
+                    f"만들 때 사진을 안 바꾸면 이렇게 됩니다) - 이 중 어느 스타일이 "
+                    f"원래 사진인지 확인하고, 나머지 스타일은 올바른 사진으로 "
+                    f"교체해주세요. 이 도구는 기존에 연결된 사진을 그대로 옮길 뿐, "
+                    f"어느 쪽이 맞는 사진인지는 판단할 수 없습니다."
+                )
             styles_with_cell_photo = {o["style_number"] for o in image_owners}
             results = engine.process(fr_wb, fr_sheet_name, bs_wbs, split_keyword=split_keyword,
                                       log=proc_log, styles_with_cell_photo=styles_with_cell_photo)
